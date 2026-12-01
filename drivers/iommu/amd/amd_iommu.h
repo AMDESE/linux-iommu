@@ -251,6 +251,7 @@ int amd_iommu_set_translate_dte(struct iommufd_viommu *viommu);
 void amd_iommu_clear_translate_dte(struct amd_iommu *iommu,
 				   struct iommu_dev_data *dev_data,
 				   u16 trans_devid);
+void amd_iommu_unbind_translate_parent(struct amd_iommu_viommu *aviommu);
 void amd_iommu_update_vfctrl_mmio_translate_devid(struct amd_iommu *iommu,
 						  u16 gid, u32 trans_devid);
 

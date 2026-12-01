@@ -98,10 +98,10 @@ void amd_iommu_pci_seg_trans_devid_fini(struct amd_iommu_pci_seg *pci_seg)
  * as allocated to @aviommu and @old_id as reserved.
  *
  * amd_iommu_set_translate_dte() cannot fail here: trans_dev_data is
- * allocated in the same trans_devid_lock section as the xarray owner
- * and is only cleared with trans_devid_free(). A later failure after
- * the new DTE is programmed must clear that DTE before the pool drops
- * @new_id.
+ * allocated and the parent bound in the same trans_devid_lock section
+ * as the xarray owner, and both are only dropped with
+ * trans_devid_free(). A later failure after the new DTE is programmed
+ * must clear that DTE before the pool drops @new_id.
  */
 static int trans_devid_do_relocate(struct amd_iommu_viommu *aviommu,
 				   u16 old_id, u16 new_id)

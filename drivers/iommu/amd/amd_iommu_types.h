@@ -766,6 +766,12 @@ struct amd_iommu_viommu {
 	u16 trans_devid;
 	/* Synthetic DTE; not stored in pci_seg->dev_data_xa */
 	struct iommu_dev_data *trans_dev_data;
+	/*
+	 * The translation DTE holds a parent iommu_array reference, so
+	 * parent flushes and completion waits reach this IOMMU even with
+	 * no endpoint attached. Guarded by trans_devid_lock.
+	 */
+	bool parent_bound;
 
 	/*
 	 * Serializes this vIOMMU's translation DTE and VFctrl TransDevID

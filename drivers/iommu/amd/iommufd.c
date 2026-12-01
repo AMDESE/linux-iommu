@@ -229,6 +229,7 @@ err_init_unlock:
 		amd_iommu_update_vfctrl_mmio_translate_devid(iommu, aviommu->gid, 0);
 		amd_iommu_clear_translate_dte(iommu, aviommu->trans_dev_data,
 					      aviommu->trans_devid);
+		amd_iommu_unbind_translate_parent(aviommu);
 		amd_iommu_free_dev_data(iommu, aviommu->trans_dev_data);
 		aviommu->trans_dev_data = NULL;
 	}
@@ -286,6 +287,7 @@ static void amd_iommufd_viommu_destroy(struct iommufd_viommu *viommu)
 	amd_iommu_update_vfctrl_mmio_translate_devid(iommu, aviommu->gid, 0);
 	amd_iommu_clear_translate_dte(iommu, aviommu->trans_dev_data,
 				      aviommu->trans_devid);
+	amd_iommu_unbind_translate_parent(aviommu);
 	amd_iommu_free_dev_data(iommu, aviommu->trans_dev_data);
 	aviommu->trans_dev_data = NULL;
 	amd_iommu_trans_devid_free(iommu->pci_seg, aviommu->trans_devid,

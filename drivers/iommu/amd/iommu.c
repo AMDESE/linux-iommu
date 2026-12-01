@@ -4076,6 +4076,15 @@ int amd_iommu_set_translate_dte(struct iommufd_viommu *viommu)
 	u16 trans_devid = aviommu->trans_devid;
 	struct iommu_dev_data *trans_dev_data;
 	unsigned long flags;
+	int ret;
+
+	/* Bind before the DTE is live so no parent flush can miss it. */
+	if (!aviommu->parent_bound) {
+		ret = amd_iommu_pdom_bind_iommu(iommu, pdom);
+		if (ret)
+			return ret;
+		aviommu->parent_bound = true;
+	}
 
 	if (!aviommu->trans_dev_data) {
 		aviommu->trans_dev_data =
@@ -4083,6 +4092,7 @@ int amd_iommu_set_translate_dte(struct iommufd_viommu *viommu)
 		if (!aviommu->trans_dev_data) {
 			pr_debug("%s: Failed to allocate dev_data for translate-device-id %#x\n",
 			       __func__, trans_devid);
+			amd_iommu_unbind_translate_parent(aviommu);
 			return -ENOMEM;
 		}
 	}
@@ -4141,6 +4151,26 @@ void amd_iommu_clear_translate_dte(struct amd_iommu *iommu,
 	 */
 	amd_iommu_make_clear_dte(iommu, trans_devid, &new);
 	amd_iommu_update_dte_slot(iommu, dev_data, trans_devid, &new);
+}
+
+/*
+ * Drop the parent binding taken by amd_iommu_set_translate_dte(). Call
+ * only once the translation DTE is cleared. Translations it cached are
+ * tagged with the parent DomID, which outlives this vIOMMU and may be
+ * reused after the parent is freed, so invalidate them first.
+ */
+void amd_iommu_unbind_translate_parent(struct amd_iommu_viommu *aviommu)
+{
+	struct amd_iommu *iommu =
+		container_of(aviommu->core.iommu_dev, struct amd_iommu, iommu);
+	struct protection_domain *pdom = aviommu->parent;
+
+	if (!aviommu->parent_bound)
+		return;
+
+	amd_iommu_flush_tlb_domid(iommu, pdom->id);
+	amd_iommu_pdom_unbind_iommu(iommu, pdom);
+	aviommu->parent_bound = false;
 }
 #endif /* CONFIG_AMD_IOMMU_IOMMUFD */
 
