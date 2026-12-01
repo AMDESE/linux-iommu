@@ -377,6 +377,12 @@ static int nested_attach_device(struct iommu_domain *dom, struct device *dev,
 	amd_iommu_nested_parent_put(dev_data, old_parent);
 	mutex_unlock(&ndom->viommu->vfctrl_lock);
 
+	/*
+	 * The nested DTE has replaced the old paging domain's. Release
+	 * that domain, which may be freed once this attach returns.
+	 */
+	amd_iommu_nested_release_old_domain(dev_data);
+
 out_err:
 	mutex_unlock(&dev_data->mutex);
 

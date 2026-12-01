@@ -2777,15 +2777,42 @@ out:
 }
 
 /*
+ * Drop @dev_data's hold on its paging domain once its DTE no longer
+ * references that domain: flush, leave the lists, free the GCR3 table
+ * and give back the IOMMU binding. Caller holds @dev_data->mutex.
+ */
+static void dev_data_release_domain(struct iommu_dev_data *dev_data)
+{
+	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
+	struct protection_domain *domain = dev_data->domain;
+	unsigned long flags;
+
+	/* Flush IOTLB and wait for the flushes to finish */
+	spin_lock_irqsave(&domain->lock, flags);
+	amd_iommu_domain_flush_all(domain);
+	/* Already off the list if the device was nest-attached */
+	list_del_init(&dev_data->list);
+	spin_unlock_irqrestore(&domain->lock, flags);
+
+	/* Clear GCR3 table */
+	if (pdom_is_sva_capable(domain))
+		destroy_gcr3_table(dev_data, domain);
+
+	/* Update data structures */
+	dev_data->domain = NULL;
+
+	/* decrease reference counters - needs to happen after the flushes */
+	pdom_detach_iommu(iommu, domain);
+}
+
+/*
  * Removes a device from a protection domain (with devtable_lock held)
  */
 static void detach_device(struct device *dev)
 {
 	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
 	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
-	struct protection_domain *domain = dev_data->domain;
 	struct protection_domain *old_parent;
-	unsigned long flags;
 
 	mutex_lock(&dev_data->mutex);
 
@@ -2813,25 +2840,40 @@ static void detach_device(struct device *dev)
 	dev_update_dte(dev_data, false);
 	amd_iommu_nested_parent_put(dev_data, old_parent);
 
-	/* Flush IOTLB and wait for the flushes to finish */
-	spin_lock_irqsave(&domain->lock, flags);
-	amd_iommu_domain_flush_all(domain);
-	/* Already off the list if the device was nest-attached */
-	list_del_init(&dev_data->list);
-	spin_unlock_irqrestore(&domain->lock, flags);
-
-	/* Clear GCR3 table */
-	if (pdom_is_sva_capable(domain))
-		destroy_gcr3_table(dev_data, domain);
-
-	/* Update data structures */
-	dev_data->domain = NULL;
-
-	/* decrease reference counters - needs to happen after the flushes */
-	pdom_detach_iommu(iommu, domain);
+	dev_data_release_domain(dev_data);
 
 out:
 	mutex_unlock(&dev_data->mutex);
+}
+
+/*
+ * A nested attach replaced the device's paging-domain DTE, so that
+ * domain has no claim on the device any more and the core is free to
+ * destroy it once the attach returns. Release it, or dev_data->domain
+ * dangles for the fault handler, PPR completion and a later detach.
+ *
+ * The DTE is already the nested one, so unlike detach_device() this
+ * neither clears it nor disables ATS, which the nested device keeps
+ * using. Caller holds @dev_data->mutex.
+ */
+void amd_iommu_nested_release_old_domain(struct iommu_dev_data *dev_data)
+{
+	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
+
+	lockdep_assert_held(&dev_data->mutex);
+
+	if (!dev_data->domain)
+		return;
+
+	if (dev_data->ppr) {
+		iopf_queue_flush_dev(dev_data->dev);
+		amd_iommu_iopf_remove_device(iommu, dev_data);
+	}
+
+	if (dev_is_pci(dev_data->dev))
+		pdev_disable_cap_pri(to_pci_dev(dev_data->dev));
+
+	dev_data_release_domain(dev_data);
 }
 
 static int iommu_init_device_caps(struct iommu_dev_data *dev_data,
@@ -3704,11 +3746,10 @@ static int amd_iommu_attach_device(struct iommu_domain *dom, struct device *dev,
 
 	/*
 	 * Skip attach when the device is already on this domain. A
-	 * nest-attached device is the exception: domain still reads as
-	 * the nest parent, but the DTE is the nested one, so attaching
-	 * back to the parent has to reprogram it.
+	 * nest-attached device has no dev_data->domain, so attaching it
+	 * back to the nest parent reprograms the DTE.
 	 */
-	if (dev_data->domain == domain && !dev_data->nested_dom)
+	if (dev_data->domain == domain)
 		return 0;
 
 	dev_data->defer_attach = false;
@@ -3834,8 +3875,8 @@ static void set_dirty_tracking_nested_devs(struct protection_domain *pdomain,
  * Take @dev_data off its paging domain's device list. Membership of that
  * list means the DTE is a plain stage-2 entry that set_dte_entry() may
  * rebuild, which stops being true once a nested DTE is programmed.
- * The domain reference and the IOMMU binding stay; attach_device()
- * rebuilds the list membership when the DTE becomes plain again.
+ * The domain reference and the IOMMU binding stay until the caller
+ * releases them with amd_iommu_nested_release_old_domain().
  */
 void amd_iommu_dev_list_remove(struct iommu_dev_data *dev_data)
 {
