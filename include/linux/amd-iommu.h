@@ -10,9 +10,8 @@
 
 #include <linux/types.h>
 
-#include <asm/irq_remapping.h>
-
 struct amd_iommu;
+struct amd_iommu_pi_data;
 struct pci_dev;
 
 struct kvm;

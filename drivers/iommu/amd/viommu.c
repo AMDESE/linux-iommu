@@ -16,6 +16,7 @@
 #include <uapi/linux/iommufd.h>
 
 #include <asm/iommu.h>
+#include <asm/irq_remapping.h>
 #include <asm/set_memory.h>
 
 #include "iommufd.h"
