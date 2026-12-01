@@ -1265,6 +1265,8 @@ void amd_viommu_clear_ext_int_remap(struct kvm *kvm, struct amd_iommu *iommu,
 		EXT_INTREMAP_EVENT,
 		EXT_INTREMAP_PPR,
 	};
+	const struct amd_iommu_svm_ops *ops;
+	void (*clear)(struct kvm *kvm, void *ir_data);
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(types); i++) {
@@ -1275,8 +1277,19 @@ void amd_viommu_clear_ext_int_remap(struct kvm *kvm, struct amd_iommu *iommu,
 		if (!eirte)
 			continue;
 
-		if (svm_ops && svm_ops->clear_ext_ir_affinity)
-			svm_ops->clear_ext_ir_affinity(kvm, &eirte->ir_data);
+		/*
+		 * Sample under RCU, then call outside it. The callback frees
+		 * an entry and waits for an IRTE flush. ext_ir_kvm still holds
+		 * the kvm-amd pin, so the sampled callback stays mapped.
+		 */
+		rcu_read_lock();
+		ops = rcu_dereference(svm_ops);
+		clear = NULL;
+		if (ops)
+			clear = ops->clear_ext_ir_affinity;
+		rcu_read_unlock();
+		if (clear)
+			clear(kvm, &eirte->ir_data);
 		remove_ext_irte(iommu, eirte);
 	}
 }

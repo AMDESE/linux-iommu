@@ -39,7 +39,8 @@ void amd_iommu_debugfs_setup(void);
 static inline void amd_iommu_debugfs_setup(void) {}
 #endif
 
-extern const struct amd_iommu_svm_ops *svm_ops;
+/* Publish with rcu_assign_pointer(); load with rcu_dereference(). */
+extern const struct amd_iommu_svm_ops __rcu *svm_ops;
 
 /* Needed for interrupt remapping */
 int amd_iommu_prepare(void);

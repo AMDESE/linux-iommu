@@ -78,7 +78,7 @@ static int amd_iommufd_set_ext_int_remap(struct iommufd_viommu *viommu,
 	 * kvm_from_fd() must not sleep.
 	 */
 	rcu_read_lock();
-	ops = svm_ops;
+	ops = rcu_dereference(svm_ops);
 	if (!ops || !ops->kvm_from_fd || !ops->put_kvm) {
 		rcu_read_unlock();
 		return -ENODEV;

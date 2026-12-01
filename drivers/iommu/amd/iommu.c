@@ -60,7 +60,7 @@ LIST_HEAD(hpet_map);
 LIST_HEAD(acpihid_map);
 
 const struct iommu_ops amd_iommu_ops;
-const struct amd_iommu_svm_ops *svm_ops;
+const struct amd_iommu_svm_ops __rcu *svm_ops;
 
 int amd_iommu_max_glx_val = -1;
 
@@ -1242,12 +1242,14 @@ static void iommu_poll_events(struct amd_iommu *iommu)
 #ifdef CONFIG_IRQ_REMAP
 int amd_iommu_register_svm_ops(const struct amd_iommu_svm_ops *ops)
 {
-	svm_ops = ops;
+	rcu_assign_pointer(svm_ops, ops);
 
 	/*
 	 * Ensure all in-flight IRQ handlers run to completion before returning
 	 * to the caller, e.g. to ensure module code isn't unloaded while it's
-	 * being executed in the IRQ handler.
+	 * being executed in the IRQ handler. Readers must hold rcu_read_lock()
+	 * across the load and any callback that is not otherwise pinning
+	 * kvm-amd.
 	 */
 	if (!ops)
 		synchronize_rcu();
@@ -1279,17 +1281,24 @@ static void iommu_poll_ga_log(struct amd_iommu *iommu)
 		/* Handle GA entry */
 		switch (GA_REQ_TYPE(log_entry)) {
 		case GA_GUEST_NR: {
-			const struct amd_iommu_svm_ops *ops = svm_ops;
+			const struct amd_iommu_svm_ops *ops;
 
-			if (!ops || !ops->ga_log_notifier)
-				break;
+			/*
+			 * The IRQ thread is preemptible, so synchronize_rcu()
+			 * on unregister waits only while this section is held
+			 * through the callback.
+			 */
+			rcu_read_lock();
+			ops = rcu_dereference(svm_ops);
+			if (ops && ops->ga_log_notifier) {
+				pr_debug("%s: devid=%#x, ga_tag=%#x\n",
+					 __func__, GA_DEVID(log_entry),
+					 GA_TAG(log_entry));
 
-			pr_debug("%s: devid=%#x, ga_tag=%#x\n",
-				 __func__, GA_DEVID(log_entry),
-				 GA_TAG(log_entry));
-
-			if (ops->ga_log_notifier(GA_TAG(log_entry)) != 0)
-				pr_err("GA log notifier failed.\n");
+				if (ops->ga_log_notifier(GA_TAG(log_entry)))
+					pr_err("GA log notifier failed.\n");
+			}
+			rcu_read_unlock();
 			break;
 		}
 		default:
