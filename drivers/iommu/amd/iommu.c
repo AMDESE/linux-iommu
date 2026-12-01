@@ -3728,7 +3728,12 @@ static bool amd_iommu_capable(struct device *dev, enum iommu_cap cap)
 	return false;
 }
 
-/* Apply @enable to the HAD bit of one DTE, leaving the rest of it alone. */
+/*
+ * Apply @enable to the HAD bit of one DTE, leaving the rest of it alone,
+ * then copy that DTE onto its alias slots. device_flush_dte() reloads
+ * those slots, so they have to carry the new HAD before the invalidate.
+ * Synthetic DTEs leave dev NULL and have no alias to clone.
+ */
 static void sync_dev_dte_had(struct amd_iommu *iommu,
 			     struct iommu_dev_data *dev_data, bool enable)
 {
@@ -3743,6 +3748,8 @@ static void sync_dev_dte_had(struct amd_iommu *iommu,
 	dte->data[0] = new;
 	spin_unlock_irqrestore(&dev_data->dte_lock, flags);
 
+	if (dev_data->dev)
+		clone_aliases(iommu, dev_data->dev);
 	device_flush_dte(iommu, dev_data);
 }
 
