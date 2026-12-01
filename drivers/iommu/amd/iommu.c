@@ -2074,16 +2074,29 @@ static void __domain_flush_pages(struct protection_domain *domain,
 		ret |= device_flush_iotlb(dev_data, address, last, pasid, gn);
 	}
 
-	/*
-	 * Nest-attached devices are not on dev_list but still cache
-	 * stage-2 translations from this table, so their IOTLB needs
-	 * the same flush.
-	 */
+	WARN_ON(ret);
+}
+
+/*
+ * Nest-attached devices are not on dev_list but translate through this
+ * table at stage 2. Their ATC is keyed by stage-1 addresses, which a
+ * stage-2 range cannot be mapped back to, so flush the whole ATC. The
+ * IOMMU's own cache needs nothing extra: INVALIDATE_IOMMU_PAGES with
+ * GN=0 drops every guest translation of the hDomID.
+ */
+static void domain_flush_nested_iotlb(struct protection_domain *domain)
+{
+	struct iommu_dev_data *dev_data;
+	int ret = 0;
+
+	lockdep_assert_held(&domain->lock);
+
 	list_for_each_entry(dev_data, &domain->nested_dev_list, nested_list) {
 		if (!dev_data->ats_enabled)
 			continue;
 
-		ret |= device_flush_iotlb(dev_data, address, last, pasid, gn);
+		ret |= device_flush_iotlb(dev_data, 0, U64_MAX,
+					  IOMMU_NO_PASID, false);
 	}
 
 	WARN_ON(ret);
@@ -2097,6 +2110,7 @@ void amd_iommu_domain_flush_pages(struct protection_domain *domain,
 	if (likely(!amd_iommu_np_cache) ||
 	    unlikely(address == 0 && last == U64_MAX)) {
 		__domain_flush_pages(domain, address, last, flags);
+		domain_flush_nested_iotlb(domain);
 
 		/* Wait until IOMMU TLB and all device IOTLB flushes are complete */
 		domain_flush_complete(domain);
@@ -2126,6 +2140,7 @@ void amd_iommu_domain_flush_pages(struct protection_domain *domain,
 		if (check_add_overflow(flush_last, 1, &address))
 			break;
 	}
+	domain_flush_nested_iotlb(domain);
 
 	/* Wait until IOMMU TLB and all device IOTLB flushes are complete */
 	domain_flush_complete(domain);
