@@ -141,6 +141,21 @@ static void write_dte_lower128(struct dev_table_entry *ptr, struct dev_table_ent
 }
 
 /*
+ * Does @new change a DMA field of the upper 128 bits of the live DTE @ptr?
+ *
+ * data[2] outside ~DTE_DATA2_INTR_MASK belongs to interrupt remapping and
+ * is preserved on write, so only the DMA bits there count: the guest
+ * paging mode among them. data[3] holds the vIOMMU fields (VIOMMU_EN,
+ * GDeviceID, GuestID) and is entirely DMA state. Caller holds the DTE lock.
+ */
+static bool dte_upper_dma_changed(const struct dev_table_entry *ptr,
+				  const struct dev_table_entry *new)
+{
+	return ((ptr->data[2] ^ new->data[2]) & ~DTE_DATA2_INTR_MASK) ||
+	       ptr->data[3] != new->data[3];
+}
+
+/*
  * Note:
  * IOMMU reads the entire Device Table entry in a single 256-bit transaction
  * but the driver is programming DTE using 2 128-bit cmpxchg. So, the driver
@@ -187,13 +202,15 @@ static void update_dte256(struct amd_iommu *iommu, struct iommu_dev_data *dev_da
 		write_dte_lower128(ptr, new);
 		write_dte_upper128(ptr, new);
 		iommu_flush_dte_sync(iommu, devid);
-	} else if (FIELD_GET(DTE_GPT_LEVEL_MASK, ptr->data[2]) !=
-		   FIELD_GET(DTE_GPT_LEVEL_MASK, new->data[2])) {
+	} else if (dte_upper_dma_changed(ptr, new)) {
 		/*
 		 * Both DTEs are valid and have guest page table,
-		 * but have different number of levels. So, we need
-		 * to upadte both upper and lower 128-bit value, which
-		 * require disabling and flushing.
+		 * but the upper 128 bits differ in a DMA field: the
+		 * number of levels, or the vIOMMU guest identity in
+		 * data[3]. So, we need to update both upper and lower
+		 * 128-bit value, which require disabling and flushing.
+		 * The IOMMU reads the DTE as one 256-bit transaction,
+		 * so the halves must not be mixed while V is set.
 		 */
 		struct dev_table_entry clear = {};
 
@@ -208,8 +225,9 @@ static void update_dte256(struct amd_iommu *iommu, struct iommu_dev_data *dev_da
 	} else {
 		/*
 		 * Both DTEs are valid and have guest page table,
-		 * and same number of levels. We just need to only
-		 * update the lower 128-bit. So no need to disable DTE.
+		 * and the DMA fields of the upper 128 bits are the
+		 * same. We just need to only update the lower 128-bit.
+		 * So no need to disable DTE.
 		 */
 		write_dte_lower128(ptr, new);
 	}
