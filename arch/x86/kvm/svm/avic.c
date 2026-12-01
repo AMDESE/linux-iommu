@@ -1562,6 +1562,13 @@ static int avic_set_ext_ir_affinity(struct kvm *kvm, u32 vcpu_id,
 
 static void avic_clear_ext_ir_affinity(struct kvm *kvm, void *ir_data)
 {
+	/*
+	 * The flush unlinks entries and deactivates them after dropping
+	 * ir_list_lock, but holds ext_ir_lock throughout. Take it so the
+	 * caller cannot free ir_data while a flush still uses it.
+	 */
+	guard(spinlock_irqsave)(&to_kvm_svm(kvm)->ext_ir_lock);
+
 	svm_ext_ir_list_del(kvm, ir_data);
 	WARN_ON_ONCE(amd_iommu_deactivate_guest_mode(ir_data));
 }
