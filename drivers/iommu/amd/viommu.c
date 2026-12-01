@@ -8,6 +8,8 @@
 
 #include <linux/delay.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/iommu.h>
 #include <linux/iommufd.h>
 #include <linux/amd-iommu.h>
@@ -137,6 +139,7 @@ static void __init amd_viommu_vf_vfcntl_unmap(struct amd_iommu *iommu)
 
 
 static bool viommu_cmdbuf_enabled(struct amd_iommu *iommu);
+static void viommu_stuck_reclaim(struct amd_iommu *iommu, bool resched);
 
 static void viommu_free_self_dev_data(struct amd_iommu *iommu)
 {
@@ -195,6 +198,13 @@ static void free_ext_int_remap_tbl(struct amd_iommu *iommu);
 
 void __init amd_viommu_uninit(struct amd_iommu *iommu)
 {
+	if (iommu->viommu_stuck_ready) {
+		cancel_delayed_work_sync(&iommu->viommu_stuck_work);
+		viommu_stuck_reclaim(iommu, false);
+		iommu->viommu_stuck_ready = false;
+		cancel_delayed_work_sync(&iommu->viommu_stuck_work);
+	}
+
 	viommu_disable(iommu);
 	iommu->flags &= ~AMD_IOMMU_FLAG_VIOMMU_EN;
 	viommu_free_self_dev_data(iommu);
@@ -503,9 +513,16 @@ static void free_ext_int_remap_tbl(struct amd_iommu *iommu)
 	iommu->ext_ir_table = NULL;
 }
 
+static void viommu_stuck_workfn(struct work_struct *work);
+
 int __init amd_viommu_init(struct amd_iommu *iommu)
 {
 	int ret;
+
+	INIT_LIST_HEAD(&iommu->viommu_stuck);
+	mutex_init(&iommu->viommu_stuck_lock);
+	INIT_DELAYED_WORK(&iommu->viommu_stuck_work, viommu_stuck_workfn);
+	iommu->viommu_stuck_ready = true;
 
 	ret = viommu_vf_vfcntl_init(iommu);
 	if (ret)
@@ -599,21 +616,24 @@ static void __maybe_unused free_private_vm_region(struct amd_iommu *iommu, u64 *
  * iommu_completion_wait() does not drain it. A readq() of CONTROL_EN
  * is also unrelated. Poll WRITE=0 before ringing a new doorbell and
  * after each write so the table update is retired before the caller
- * proceeds (DTE commit, unmap/free).
+ * unmaps the window.
+ *
+ * Returns 0, or -ETIMEDOUT if the bit is still set after 100 ms.
  */
-static void vfctrl_wait_write_clear(struct amd_iommu *iommu, u16 gid,
-				    unsigned int offset)
+static int vfctrl_wait_write_clear(struct amd_iommu *iommu, u16 gid,
+				   unsigned int offset)
 {
 	u8 __iomem *reg = VIOMMU_VFCTRL_MMIO_BASE(iommu, gid) + offset;
 	int i;
 
 	for (i = 0; i < LOOP_TIMEOUT; i++) {
 		if (!(readq(reg) & DEVID_ENTRY_WRITE))
-			return;
+			return 0;
 		udelay(1);
 	}
-	pr_debug("%s: WRITE timeout gid=%#x offset=%#x val=%#llx\n",
-		 __func__, gid, offset, readq(reg));
+	pr_err("%s: WRITE timeout gid=%#x offset=%#x val=%#llx\n",
+	       __func__, gid, offset, readq(reg));
+	return -ETIMEDOUT;
 }
 
 /*
@@ -634,9 +654,11 @@ static void set_device_mapping_unlocked(struct amd_iommu *iommu, u16 gid,
 	      FIELD_PREP(DEVID_ENTRY_HDEVID_MASK, hdev_id) |
 	      DEVID_ENTRY_WRITE | DEVID_ENTRY_VALID;
 
-	vfctrl_wait_write_clear(iommu, gid, VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
+	vfctrl_wait_write_clear(iommu, gid,
+				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
 	writeq(val, vfctrl + VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
-	vfctrl_wait_write_clear(iommu, gid, VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
+	vfctrl_wait_write_clear(iommu, gid,
+				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
 }
 
 /*
@@ -647,7 +669,8 @@ static void set_device_mapping_unlocked(struct amd_iommu *iommu, u16 gid,
 void amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
 				   u16 hdev_id, u16 gdev_id)
 {
-	struct amd_iommu *iommu = container_of(aviommu->core.iommu_dev, struct amd_iommu, iommu);
+	struct amd_iommu *iommu = container_of(aviommu->core.iommu_dev,
+					       struct amd_iommu, iommu);
 
 	pr_debug("%s: iommu_devid=%#x, gid=%#x, hdev_id=%#x, gdev_id=%#x\n",
 		 __func__, pci_dev_id(iommu->dev), aviommu->gid, hdev_id,
@@ -678,10 +701,10 @@ static int domain_id_update_unlocked(struct amd_iommu *iommu, u16 gid,
 	      DOMID_ENTRY_WRITE | DOMID_ENTRY_VALID;
 
 	vfctrl_wait_write_clear(iommu, gid,
-			VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
+				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
 	writeq(val, vfctrl + VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
 	vfctrl_wait_write_clear(iommu, gid,
-			VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
+				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
 
 	return 0;
 }
@@ -711,28 +734,35 @@ static bool viommu_vfctrl_ready(struct amd_iommu *iommu)
 }
 
 /*
- * Drain outstanding CONTROL0/CONTROL1 table DMA before the IPA pages
- * are unmapped and freed. Do not rewrite 0..0xFFFF: vDevice destroy
- * and nested_domain_free already restored idle entries, and a full
- * walk would start 128K new DMA writes into pages about to be freed.
+ * Poll CONTROL0 and CONTROL1 whenever VFCTRL MMIO is mapped. The
+ * doorbell is an MMIO store into the IPA-backed tables, so a disabled
+ * command buffer does not mean WRITE has retired. Do not rewrite
+ * 0..0xFFFF: vDevice destroy and nested_domain_free already restored
+ * idle entries.
  *
- * Skip after disable_iommus(): CMDBUF_EN is already clear, matching
- * viommu_priv_unmap_free() which skips IOTLB invalidation.
+ * Returns 0 when CONTROL0's WRITE bit is clear. *@ctrl1_ret is the
+ * CONTROL1 result. A negative errno means that bit is still set.
+ * If MMIO is gone there is nothing to poll.
  */
-static void viommu_drain_mapping(struct amd_iommu *iommu,
-				 struct amd_iommu_viommu *aviommu)
+static int viommu_drain_mapping(struct amd_iommu *iommu,
+				struct amd_iommu_viommu *aviommu,
+				int *ctrl1_ret)
 {
 	u16 gid = aviommu->gid;
+	int ret0 = 0, ret1 = 0;
 
-	if (!viommu_vfctrl_ready(iommu))
-		return;
+	*ctrl1_ret = 0;
+	if (!iommu->vfctrl_base)
+		return 0;
 
 	mutex_lock(&aviommu->vfctrl_lock);
-	vfctrl_wait_write_clear(iommu, gid,
+	ret0 = vfctrl_wait_write_clear(iommu, gid,
 			VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
-	vfctrl_wait_write_clear(iommu, gid,
+	ret1 = vfctrl_wait_write_clear(iommu, gid,
 			VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
 	mutex_unlock(&aviommu->vfctrl_lock);
+	*ctrl1_ret = ret1;
+	return ret0;
 }
 
 static void viommu_prefill_resched(struct amd_iommu_viommu *aviommu, int i)
@@ -785,28 +815,227 @@ static void viommu_prefill_mapping(struct amd_iommu *iommu,
 	mutex_unlock(&aviommu->vfctrl_lock);
 }
 
-void amd_viommu_uninit_one(struct amd_iommu *iommu, struct amd_iommu_viommu *aviommu)
+/*
+ * One gid whose CONTROL WRITE bit did not clear. The amd_iommu_viommu
+ * is gone when destroy returns, so the record lives on the IOMMU.
+ * Pages stay mapped until the bit reads zero.
+ */
+struct viommu_stuck_gid {
+	struct list_head list;
+	u16 gid;
+	bool ctrl0;
+	bool ctrl1;
+	u64 *devid;
+	u64 *domid;
+	u64 devid_iova;
+	u64 domid_iova;
+	size_t devid_size;
+	size_t domid_size;
+};
+
+/* Bit 63 is WRITE on both CONTROL0 and CONTROL1. */
+static bool vfctrl_write_pending(struct amd_iommu *iommu, u16 gid,
+				 unsigned int offset)
 {
+	u8 __iomem *reg = VIOMMU_VFCTRL_MMIO_BASE(iommu, gid) + offset;
+
+	return !!(readq(reg) & DEVID_ENTRY_WRITE);
+}
+
+static struct viommu_stuck_gid *viommu_stuck_find(struct amd_iommu *iommu,
+						  u16 gid)
+{
+	struct viommu_stuck_gid *s;
+
+	lockdep_assert_held(&iommu->viommu_stuck_lock);
+	list_for_each_entry(s, &iommu->viommu_stuck, list) {
+		if (s->gid == gid)
+			return s;
+	}
+	return NULL;
+}
+
+static void viommu_stuck_workfn(struct work_struct *work)
+{
+	struct amd_iommu *iommu = container_of(to_delayed_work(work),
+					       struct amd_iommu,
+					       viommu_stuck_work);
+
+	viommu_stuck_reclaim(iommu, true);
+}
+
+static void viommu_stuck_reclaim(struct amd_iommu *iommu, bool resched)
+{
+	struct viommu_stuck_gid *s, *tmp;
+	LIST_HEAD(done);
+	bool pending = false;
+
+	if (!iommu->vfctrl_base)
+		return;
+
+	mutex_lock(&iommu->viommu_stuck_lock);
+	list_for_each_entry_safe(s, tmp, &iommu->viommu_stuck, list) {
+		if (s->ctrl0 &&
+		    !vfctrl_write_pending(iommu, s->gid,
+				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET))
+			s->ctrl0 = false;
+		if (s->ctrl1 &&
+		    !vfctrl_write_pending(iommu, s->gid,
+				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET))
+			s->ctrl1 = false;
+		if (!s->ctrl0 && !s->ctrl1)
+			list_move(&s->list, &done);
+	}
+	pending = !list_empty(&iommu->viommu_stuck);
+	mutex_unlock(&iommu->viommu_stuck_lock);
+
+	list_for_each_entry_safe(s, tmp, &done, list) {
+		if (s->devid)
+			viommu_priv_unmap_free(iommu, s->devid_iova,
+					       s->devid_size, s->devid);
+		if (s->domid)
+			viommu_priv_unmap_free(iommu, s->domid_iova,
+					       s->domid_size, s->domid);
+		ida_free(&iommu->gid_ida, s->gid);
+		list_del(&s->list);
+		kfree(s);
+	}
+
+	if (resched && pending && iommu->viommu_stuck_ready)
+		schedule_delayed_work(&iommu->viommu_stuck_work, HZ);
+}
+
+static void viommu_stuck_adopt(struct viommu_stuck_gid *s, bool ctrl0,
+			       bool stuck, u64 *cpu, u64 iova, size_t size)
+{
+	if (!stuck)
+		return;
+
+	if (ctrl0) {
+		s->ctrl0 = true;
+		if (!cpu)
+			return;
+		if (s->devid) {
+			pr_err("vIOMMU stuck DevID window already parked\n");
+			return;
+		}
+		s->devid = cpu;
+		s->devid_iova = iova;
+		s->devid_size = size;
+	} else {
+		s->ctrl1 = true;
+		if (!cpu)
+			return;
+		if (s->domid) {
+			pr_err("vIOMMU stuck DomID window already parked\n");
+			return;
+		}
+		s->domid = cpu;
+		s->domid_iova = iova;
+		s->domid_size = size;
+	}
+}
+
+/*
+ * Keep @gid allocated and the stuck window mapped. Returns -EBUSY.
+ * On allocation failure the pages and the gid are leaked on purpose:
+ * freeing either would let a later map reuse an in-flight DMA target.
+ */
+static int viommu_park_gid(struct amd_iommu *iommu, u16 gid,
+			   bool ctrl0, u64 *devid,
+			   bool ctrl1, u64 *domid)
+{
+	struct viommu_stuck_gid *s, *old;
+	u64 devid_iova, domid_iova;
+
+	if (!ctrl0 && !ctrl1)
+		return 0;
+
+	devid_iova = VIOMMU_DEVID_MAPPING_BASE +
+		     (u64)gid * VIOMMU_DEVID_MAPPING_ENTRY_SIZE;
+	domid_iova = VIOMMU_DOMID_MAPPING_BASE +
+		     (u64)gid * VIOMMU_DOMID_MAPPING_ENTRY_SIZE;
+
+	if (!iommu->viommu_stuck_ready) {
+		pr_err("vIOMMU gid %#x WRITE stuck during init unwind\n", gid);
+		return -EBUSY;
+	}
+
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s) {
+		pr_err("vIOMMU gid %#x WRITE stuck; leaking map pages\n", gid);
+		return -EBUSY;
+	}
+
+	s->gid = gid;
+	viommu_stuck_adopt(s, true, ctrl0, devid,
+			   devid_iova, VIOMMU_DEVID_MAPPING_ENTRY_SIZE);
+	viommu_stuck_adopt(s, false, ctrl1, domid,
+			   domid_iova, VIOMMU_DOMID_MAPPING_ENTRY_SIZE);
+
+	mutex_lock(&iommu->viommu_stuck_lock);
+	old = viommu_stuck_find(iommu, gid);
+	if (old) {
+		viommu_stuck_adopt(old, true, s->ctrl0, s->devid,
+				   devid_iova, VIOMMU_DEVID_MAPPING_ENTRY_SIZE);
+		viommu_stuck_adopt(old, false, s->ctrl1, s->domid,
+				   domid_iova, VIOMMU_DOMID_MAPPING_ENTRY_SIZE);
+		mutex_unlock(&iommu->viommu_stuck_lock);
+		kfree(s);
+	} else {
+		list_add(&s->list, &iommu->viommu_stuck);
+		mutex_unlock(&iommu->viommu_stuck_lock);
+	}
+	schedule_delayed_work(&iommu->viommu_stuck_work, HZ);
+	return -EBUSY;
+}
+
+int amd_viommu_uninit_one(struct amd_iommu *iommu,
+			  struct amd_iommu_viommu *aviommu)
+{
+	u64 *devid, *domid;
+	int ret0, ret1 = 0;
+
 	pr_debug("%s: gid=%u\n", __func__, aviommu->gid);
 
 	/*
-	 * Wait until CONTROL0/CONTROL1 table DMA has retired before
-	 * the backing pages are unmapped and freed.
+	 * Free a window only after its WRITE bit reads zero. A stuck
+	 * bit keeps the pages and the gid until reclaim sees it clear.
 	 */
-	viommu_drain_mapping(iommu, aviommu);
-	free_private_vm_region(iommu, &aviommu->devid_table,
-			       VIOMMU_DEVID_MAPPING_BASE,
-			       VIOMMU_DEVID_MAPPING_ENTRY_SIZE,
-			       aviommu->gid);
-	free_private_vm_region(iommu, &aviommu->domid_table,
-			       VIOMMU_DOMID_MAPPING_BASE,
-			       VIOMMU_DOMID_MAPPING_ENTRY_SIZE,
-			       aviommu->gid);
+	ret0 = viommu_drain_mapping(iommu, aviommu, &ret1);
+	devid = aviommu->devid_table;
+	domid = aviommu->domid_table;
+
+	if (!ret0) {
+		free_private_vm_region(iommu, &aviommu->devid_table,
+				       VIOMMU_DEVID_MAPPING_BASE,
+				       VIOMMU_DEVID_MAPPING_ENTRY_SIZE,
+				       aviommu->gid);
+	} else {
+		aviommu->devid_table = NULL;
+	}
+
+	if (!ret1) {
+		free_private_vm_region(iommu, &aviommu->domid_table,
+				       VIOMMU_DOMID_MAPPING_BASE,
+				       VIOMMU_DOMID_MAPPING_ENTRY_SIZE,
+				       aviommu->gid);
+	} else {
+		aviommu->domid_table = NULL;
+	}
+
+	if (ret0 || ret1)
+		return viommu_park_gid(iommu, aviommu->gid,
+				       ret0, devid, ret1, domid);
+	return 0;
 }
 
 int amd_viommu_init_one(struct amd_iommu *iommu, struct amd_iommu_viommu *viommu)
 {
 	int ret;
+
+	if (iommu->viommu_stuck_ready)
+		viommu_stuck_reclaim(iommu, true);
 
 	ret = alloc_private_vm_region(iommu, &viommu->devid_table,
 				      VIOMMU_DEVID_MAPPING_BASE,
@@ -826,7 +1055,8 @@ int amd_viommu_init_one(struct amd_iommu *iommu, struct amd_iommu_viommu *viommu
 
 	return 0;
 err_out:
-	amd_viommu_uninit_one(iommu, viommu);
+	if (amd_viommu_uninit_one(iommu, viommu) == -EBUSY)
+		return -EBUSY;
 	return ret;
 }
 

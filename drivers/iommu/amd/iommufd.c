@@ -136,6 +136,7 @@ int amd_iommufd_viommu_init(struct iommufd_viommu *viommu, struct iommu_domain *
 	bool trans_devid_allocated = false;
 	bool trans_dte_set = false;
 	bool uninit_on_err = false;
+	bool gid_parked = false;
 	struct iommu_viommu_amd data = {};
 	struct protection_domain *pdom = to_pdomain(parent);
 	struct amd_iommu_viommu *aviommu = container_of(viommu, struct amd_iommu_viommu, core);
@@ -201,8 +202,11 @@ int amd_iommufd_viommu_init(struct iommufd_viommu *viommu, struct iommu_domain *
 	mutex_unlock(&aviommu->trans_devid_lock);
 
 	ret = amd_viommu_init_one(iommu, aviommu);
-	if (ret)
+	if (ret) {
+		if (ret == -EBUSY)
+			gid_parked = true;
 		goto err_init;
+	}
 	uninit_on_err = true;
 
 	ret = iommu_copy_struct_to_user(user_data, &data,
@@ -232,12 +236,14 @@ err_init_unlock:
 		amd_iommu_trans_devid_free(iommu->pci_seg, aviommu->trans_devid,
 					   aviommu);
 	mutex_unlock(&aviommu->trans_devid_lock);
-	if (uninit_on_err)
-		amd_viommu_uninit_one(iommu, aviommu);
+	if (uninit_on_err &&
+	    amd_viommu_uninit_one(iommu, aviommu) == -EBUSY)
+		gid_parked = true;
 err_trans_devid:
 	iommufd_viommu_destroy_mmap(&aviommu->core, aviommu->vfmmio_mmap_offset);
 err_mmap:
-	amd_iommu_gid_free(iommu, aviommu->gid);
+	if (!gid_parked)
+		amd_iommu_gid_free(iommu, aviommu->gid);
 err_gid:
 	mutex_destroy(&aviommu->trans_devid_lock);
 	mutex_destroy(&aviommu->vfctrl_lock);
@@ -286,8 +292,8 @@ static void amd_iommufd_viommu_destroy(struct iommufd_viommu *viommu)
 				   aviommu);
 	mutex_unlock(&aviommu->trans_devid_lock);
 
-	amd_viommu_uninit_one(iommu, aviommu);
-	amd_iommu_gid_free(iommu, aviommu->gid);
+	if (!amd_viommu_uninit_one(iommu, aviommu))
+		amd_iommu_gid_free(iommu, aviommu->gid);
 	mutex_destroy(&aviommu->trans_devid_lock);
 	mutex_destroy(&aviommu->vfctrl_lock);
 }

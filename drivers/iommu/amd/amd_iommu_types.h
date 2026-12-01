@@ -23,6 +23,8 @@
 #include <linux/generic_pt/iommu.h>
 #include <linux/hashtable.h>
 #include <linux/idr.h>
+#include <linux/kconfig.h>
+#include <linux/workqueue.h>
 #include <linux/xarray.h>
 
 #include <uapi/linux/iommufd.h>
@@ -1113,6 +1115,17 @@ struct amd_iommu {
 	unsigned char iopfq_name[32];
 
 	struct ida gid_ida;		 /* guest IDs for this IOMMU */
+
+#if IS_ENABLED(CONFIG_AMD_IOMMU_IOMMUFD)
+	/*
+	 * DevID/DomID windows whose CONTROL WRITE bit did not clear.
+	 * The gid stays in gid_ida until the bit reads zero.
+	 */
+	struct mutex viommu_stuck_lock;
+	struct list_head viommu_stuck;
+	struct delayed_work viommu_stuck_work;
+	bool viommu_stuck_ready;
+#endif
 
 	/* HW vIOMMU support */
 	/* Synthetic IOMMU-self DTE; not in pci_seg->dev_data_xa or pdom->dev_list */

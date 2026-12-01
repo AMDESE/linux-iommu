@@ -30,7 +30,12 @@ u64 amd_viommu_get_vfmmio_addr(struct amd_iommu *iommu, u16 gid);
 
 int amd_viommu_init_one(struct amd_iommu *iommu, struct amd_iommu_viommu *viommu);
 
-void amd_viommu_uninit_one(struct amd_iommu *iommu, struct amd_iommu_viommu *viommu);
+/*
+ * 0: caller may free the gid.
+ * -EBUSY: WRITE is still set and the gid stays reserved.
+ */
+int amd_viommu_uninit_one(struct amd_iommu *iommu,
+			  struct amd_iommu_viommu *viommu);
 
 int amd_viommu_domain_id_update_locked(struct amd_iommu_viommu *aviommu,
 				       u16 hdom_id, u16 gdom_id);
