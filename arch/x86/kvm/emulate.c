@@ -2184,6 +2184,7 @@ static int em_call_near_abs(struct x86_emulate_ctxt *ctxt)
 	return rc;
 }
 
+#ifdef CONFIG_X86_64
 static int __handle_cmpxchg16b(struct x86_emulate_ctxt *ctxt)
 {
 	__uint128_t old128 = ctxt->dst.val128;
@@ -2206,6 +2207,16 @@ static int __handle_cmpxchg16b(struct x86_emulate_ctxt *ctxt)
 	}
 	return X86EMUL_CONTINUE;
 }
+#else
+/*
+ * CMPXCHG16B needs REX.W, i.e. a guest in 64-bit mode, which a 32-bit host
+ * cannot run.  Also, 32-bit compilers have no 128-bit integer type.
+ */
+static int __handle_cmpxchg16b(struct x86_emulate_ctxt *ctxt)
+{
+	return X86EMUL_UNHANDLEABLE;
+}
+#endif
 
 static int em_cmpxchg8b(struct x86_emulate_ctxt *ctxt)
 {
