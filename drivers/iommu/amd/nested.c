@@ -64,7 +64,8 @@ static void *gdom_info_load_or_alloc_locked(struct xarray *xa,
 					    unsigned long index,
 					    unsigned long *flags)
 {
-	struct guest_domain_mapping_info *elm, *res;
+	struct guest_domain_mapping_info *elm;
+	int ret;
 
 	elm = xa_load(xa, index);
 	if (elm)
@@ -76,13 +77,18 @@ static void *gdom_info_load_or_alloc_locked(struct xarray *xa,
 	if (!elm)
 		return ERR_PTR(-ENOMEM);
 
-	res = __xa_cmpxchg(xa, index, NULL, elm, GFP_ATOMIC);
-	if (xa_is_err(res))
-		res = ERR_PTR(xa_err(res));
-
-	if (res) {
+	/*
+	 * Only return @elm once it is really in the xarray: the parent
+	 * flush and nested_domain_free() find the mapping through it.
+	 */
+	ret = __xa_insert(xa, index, elm, GFP_ATOMIC);
+	if (ret) {
 		kfree(elm);
-		return res;
+		if (ret != -EBUSY)
+			return ERR_PTR(ret);
+		/* Published by a racing caller while the lock was dropped */
+		elm = xa_load(xa, index);
+		return elm ?: ERR_PTR(-EBUSY);
 	}
 
 	refcount_set(&elm->users, 0);
@@ -408,7 +414,11 @@ static void nested_domain_free(struct iommu_domain *dom)
 			    ndom->gdom_info, NULL, GFP_ATOMIC);
 
 	xa_unlock_irqrestore(&aviommu->gdomid_array, irqflags);
-	if (WARN_ON(!curr || xa_err(curr))) {
+	/*
+	 * Any other entry belongs to a live mapping for this gdom_id;
+	 * freeing it or its hdom_id would be a use-after-free.
+	 */
+	if (WARN_ON(curr != ndom->gdom_info)) {
 		mutex_unlock(&aviommu->vfctrl_lock);
 		return;
 	}

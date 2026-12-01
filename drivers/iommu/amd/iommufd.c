@@ -157,7 +157,15 @@ int amd_iommufd_viommu_init(struct iommufd_viommu *viommu, struct iommu_domain *
 	mutex_init(&aviommu->trans_devid_lock);
 	mutex_init(&aviommu->vfctrl_lock);
 	INIT_LIST_HEAD(&aviommu->pdom_list);
-	xa_init_flags(&aviommu->gdomid_array, XA_FLAGS_ALLOC1);
+	/*
+	 * Indexed directly by guest DomID, never by xa_alloc(), and a
+	 * guest may use DomID 0. Do not use XA_FLAGS_ALLOC1: it keeps
+	 * index 0 reserved with XA_ZERO_ENTRY once the array holds
+	 * another index, so a gDomID 0 mapping would never be stored.
+	 * The parent flush would then miss its hdom_id. Locked with
+	 * xa_lock_irqsave().
+	 */
+	xa_init_flags(&aviommu->gdomid_array, XA_FLAGS_LOCK_IRQ);
 	aviommu->parent = pdom;
 
 	ret = amd_iommu_gid_alloc(iommu);
