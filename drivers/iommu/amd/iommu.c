@@ -2679,6 +2679,7 @@ static int attach_device(struct device *dev,
 {
 	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
 	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
+	struct protection_domain *old_parent;
 	struct pci_dev *pdev;
 	unsigned long flags;
 	int ret = 0;
@@ -2730,10 +2731,11 @@ skip_caps:
 	spin_unlock_irqrestore(&domain->lock, flags);
 
 	/* The DTE below replaces anything a nested attach wrote. */
-	amd_iommu_nested_dev_unlink(dev_data);
+	old_parent = amd_iommu_nested_dev_unlink(dev_data);
 
 	/* Update device table */
 	dev_update_dte(dev_data, true);
+	amd_iommu_nested_parent_put(dev_data, old_parent);
 
 out:
 	mutex_unlock(&dev_data->mutex);
@@ -2749,6 +2751,7 @@ static void detach_device(struct device *dev)
 	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
 	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
 	struct protection_domain *domain = dev_data->domain;
+	struct protection_domain *old_parent;
 	unsigned long flags;
 
 	mutex_lock(&dev_data->mutex);
@@ -2771,10 +2774,11 @@ static void detach_device(struct device *dev)
 	if (dev_is_pci(dev))
 		pdev_disable_caps(to_pci_dev(dev));
 
-	amd_iommu_nested_dev_unlink(dev_data);
+	old_parent = amd_iommu_nested_dev_unlink(dev_data);
 
 	/* Clear DTE and flush the entry */
 	dev_update_dte(dev_data, false);
+	amd_iommu_nested_parent_put(dev_data, old_parent);
 
 	/* Flush IOTLB and wait for the flushes to finish */
 	spin_lock_irqsave(&domain->lock, flags);
@@ -3579,6 +3583,7 @@ static int blocked_domain_attach_device(struct iommu_domain *domain,
 {
 	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
 	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
+	struct protection_domain *old_parent;
 
 	/*
 	 * blocked_domain is also the .release_domain, so this is the normal
@@ -3597,8 +3602,9 @@ static int blocked_domain_attach_device(struct iommu_domain *domain,
 
 	/* Clear DTE and flush the entry */
 	mutex_lock(&dev_data->mutex);
-	amd_iommu_nested_dev_unlink(dev_data);
+	old_parent = amd_iommu_nested_dev_unlink(dev_data);
 	dev_update_dte(dev_data, false);
+	amd_iommu_nested_parent_put(dev_data, old_parent);
 	mutex_unlock(&dev_data->mutex);
 
 	return 0;
@@ -3844,20 +3850,23 @@ void amd_iommu_nested_dev_link(struct protection_domain *parent,
 
 /*
  * Stop tracking @dev_data as nest-attached. Call this from every path
- * that reprograms the DTE away from the nested entry, or a toggle on
- * the old parent would keep flipping HAD. A device that was never
- * nest-attached is a no-op.
+ * that reprograms the DTE away from the nested entry, before the new
+ * DTE is written, or a toggle on the old parent would keep flipping
+ * HAD. A device that was never nest-attached is a no-op.
+ *
+ * Returns the old parent, which still holds the nested attach's
+ * binding. Pass it to amd_iommu_nested_parent_put() once the new DTE
+ * is live: until then the old DTE can still walk the parent's table,
+ * so parent flushes and completion waits must keep reaching this IOMMU.
  */
-void amd_iommu_nested_dev_unlink(struct iommu_dev_data *dev_data)
+struct protection_domain *
+amd_iommu_nested_dev_unlink(struct iommu_dev_data *dev_data)
 {
 	struct protection_domain *parent = dev_data->nested_parent;
-	struct amd_iommu *iommu;
 	unsigned long flags;
 
 	if (!parent)
-		return;
-
-	iommu = get_amd_iommu_from_dev_data(dev_data);
+		return NULL;
 
 	spin_lock_irqsave(&parent->lock, flags);
 	list_del_init(&dev_data->nested_list);
@@ -3865,8 +3874,18 @@ void amd_iommu_nested_dev_unlink(struct iommu_dev_data *dev_data)
 	dev_data->nested_dom = NULL;
 	spin_unlock_irqrestore(&parent->lock, flags);
 
-	/* Balances the reference the nested attach took. */
-	amd_iommu_pdom_unbind_iommu(iommu, parent);
+	return parent;
+}
+
+/* Balances the reference the nested attach took. */
+void amd_iommu_nested_parent_put(struct iommu_dev_data *dev_data,
+				 struct protection_domain *parent)
+{
+	if (!parent)
+		return;
+
+	amd_iommu_pdom_unbind_iommu(get_amd_iommu_from_dev_data(dev_data),
+				    parent);
 }
 
 /*

@@ -310,6 +310,7 @@ static int nested_attach_device(struct iommu_domain *dom, struct device *dev,
 	struct nested_domain *ndom = to_ndomain(dom);
 	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
 	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
+	struct protection_domain *old_parent;
 	int ret = 0;
 
 	/*
@@ -361,12 +362,13 @@ static int nested_attach_device(struct iommu_domain *dom, struct device *dev,
 
 	/*
 	 * Past the last failure. The old parent may be a different domain
-	 * from the one being joined, and the unlink drops the reference
-	 * this device holds on it.
+	 * from the one being joined. Drop this device's reference on it
+	 * only after the link has made the new DTE live.
 	 */
-	amd_iommu_nested_dev_unlink(dev_data);
+	old_parent = amd_iommu_nested_dev_unlink(dev_data);
 	amd_iommu_dev_list_remove(dev_data);
 	amd_iommu_nested_dev_link(ndom->viommu->parent, dom, dev_data);
+	amd_iommu_nested_parent_put(dev_data, old_parent);
 	mutex_unlock(&ndom->viommu->vfctrl_lock);
 
 out_err:

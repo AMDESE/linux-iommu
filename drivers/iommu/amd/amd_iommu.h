@@ -113,7 +113,10 @@ void amd_iommu_pdom_unbind_iommu(struct amd_iommu *iommu, struct protection_doma
 void amd_iommu_nested_dev_link(struct protection_domain *parent,
 			       struct iommu_domain *nested_dom,
 			       struct iommu_dev_data *dev_data);
-void amd_iommu_nested_dev_unlink(struct iommu_dev_data *dev_data);
+struct protection_domain *
+amd_iommu_nested_dev_unlink(struct iommu_dev_data *dev_data);
+void amd_iommu_nested_parent_put(struct iommu_dev_data *dev_data,
+				 struct protection_domain *parent);
 void amd_iommu_dev_list_remove(struct iommu_dev_data *dev_data);
 void amd_iommu_update_nested_dte(struct iommu_dev_data *dev_data,
 				 phys_addr_t top_paddr, unsigned int top_level);
