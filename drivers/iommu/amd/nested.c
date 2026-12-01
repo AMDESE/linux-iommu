@@ -342,15 +342,19 @@ static int nested_attach_device(struct iommu_domain *dom, struct device *dev,
 	 * idle map in between. vfctrl_lock is taken before the parent
 	 * domain lock, which the unlink and nested_dev_link() acquire.
 	 *
-	 * This is the last step that can fail, and it runs before the
-	 * device is detached, so a failure leaves the previous attachment
-	 * intact.
+	 * -EBUSY means the doorbell was not written, so the previous
+	 * attachment stays. -ETIMEDOUT means the new map is in flight,
+	 * so the device is linked to this parent anyway.
 	 */
 	mutex_lock(&ndom->viommu->vfctrl_lock);
 	ret = amd_viommu_domain_id_update_locked(ndom->viommu,
 						 ndom->gdom_info->hdom_id,
 						 ndom->gdom_id);
-	if (ret) {
+	if (ret == -ETIMEDOUT) {
+		pr_err("%s: gdom_id %#x DomID doorbell still pending\n",
+		       __func__, ndom->gdom_id);
+		ret = 0;
+	} else if (ret) {
 		mutex_unlock(&ndom->viommu->vfctrl_lock);
 		goto out_err;
 	}
@@ -377,6 +381,7 @@ static void nested_domain_free(struct iommu_domain *dom)
 	struct guest_domain_mapping_info *curr;
 	struct nested_domain *ndom __free(kfree) = to_ndomain(dom);
 	struct amd_iommu_viommu *aviommu = ndom->viommu;
+	int ret;
 
 	/*
 	 * vfctrl_lock then gdomid_array: keep the slot empty in the
@@ -424,12 +429,15 @@ static void nested_domain_free(struct iommu_domain *dom)
 	 * until this last free, so a lingering gdom_id -> hdom_id
 	 * map cannot point at a recycled ID.
 	 */
-	WARN_ON(amd_viommu_domain_id_update_locked(aviommu,
-						   aviommu->parent->id,
-						   ndom->gdom_id));
+	ret = amd_viommu_domain_id_update_locked(aviommu,
+						 aviommu->parent->id,
+						 ndom->gdom_id);
 	mutex_unlock(&aviommu->vfctrl_lock);
-
-	amd_iommu_pdom_id_free(curr->hdom_id);
+	if (ret)
+		pr_err("%s: gdom_id %#x map not idle; hdom_id %#x leaked\n",
+		       __func__, ndom->gdom_id, curr->hdom_id);
+	else
+		amd_iommu_pdom_id_free(curr->hdom_id);
 	kfree(curr);
 }
 

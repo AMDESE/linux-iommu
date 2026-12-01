@@ -40,8 +40,8 @@ int amd_viommu_uninit_one(struct amd_iommu *iommu,
 int amd_viommu_domain_id_update_locked(struct amd_iommu_viommu *aviommu,
 				       u16 hdom_id, u16 gdom_id);
 
-void amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
-				   u16 hdev_id, u16 gdev_id);
+int amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
+				  u16 hdev_id, u16 gdev_id);
 
 void amd_iommu_pci_seg_trans_devid_init(struct amd_iommu_pci_seg *pci_seg);
 void amd_iommu_pci_seg_trans_devid_fini(struct amd_iommu_pci_seg *pci_seg);
@@ -105,9 +105,11 @@ static inline u64 amd_viommu_get_vfmmio_addr(struct amd_iommu *iommu, u16 gid)
 	return 0;
 }
 
-static inline void amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
-						 u16 hdev_id, u16 gdev_id)
+static inline int
+amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
+			      u16 hdev_id, u16 gdev_id)
 {
+	return 0;
 }
 
 static inline int amd_viommu_domain_id_update_locked(struct amd_iommu_viommu *aviommu,

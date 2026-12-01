@@ -637,28 +637,41 @@ static int vfctrl_wait_write_clear(struct amd_iommu *iommu, u16 gid,
 }
 
 /*
+ * Ring one doorbell. -EBUSY: the previous WRITE is still set and @val
+ * was not written. -ETIMEDOUT: @val was written and WRITE did not clear.
+ */
+static int vfctrl_ring_write(struct amd_iommu *iommu, u16 gid,
+			     unsigned int offset, u64 val)
+{
+	if (vfctrl_wait_write_clear(iommu, gid, offset))
+		return -EBUSY;
+
+	writeq(val, VIOMMU_VFCTRL_MMIO_BASE(iommu, gid) + offset);
+	if (vfctrl_wait_write_clear(iommu, gid, offset))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+/*
  * Guest DevID table update via VFCTRL CONTROL0.
  *
  * TODO: The driver does not support QueueID yet,
  *       so current callers pass 0. This will be
  *       enhanced in the future.
  */
-static void set_device_mapping_unlocked(struct amd_iommu *iommu, u16 gid,
-					u16 hdev_id, u16 gdev_id, u16 queue_id)
+static int set_device_mapping_unlocked(struct amd_iommu *iommu, u16 gid,
+				       u16 hdev_id, u16 gdev_id, u16 queue_id)
 {
 	u64 val;
-	u8 __iomem *vfctrl = VIOMMU_VFCTRL_MMIO_BASE(iommu, gid);
 
 	val = FIELD_PREP(DEVID_ENTRY_GDEVID_MASK, gdev_id) |
 	      FIELD_PREP(DEVID_ENTRY_QUEUEID_MASK, queue_id) |
 	      FIELD_PREP(DEVID_ENTRY_HDEVID_MASK, hdev_id) |
 	      DEVID_ENTRY_WRITE | DEVID_ENTRY_VALID;
 
-	vfctrl_wait_write_clear(iommu, gid,
-				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
-	writeq(val, vfctrl + VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
-	vfctrl_wait_write_clear(iommu, gid,
-				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET);
+	return vfctrl_ring_write(iommu, gid,
+				 VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL0_OFFSET,
+				 val);
 }
 
 /*
@@ -666,19 +679,22 @@ static void set_device_mapping_unlocked(struct amd_iommu *iommu, u16 gid,
  * the IPA table DMA has retired before return. Serialized by
  * aviommu->vfctrl_lock: CONTROL0 is shared by all vDevices on this gid.
  */
-void amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
-				   u16 hdev_id, u16 gdev_id)
+int amd_viommu_set_device_mapping(struct amd_iommu_viommu *aviommu,
+				  u16 hdev_id, u16 gdev_id)
 {
 	struct amd_iommu *iommu = container_of(aviommu->core.iommu_dev,
 					       struct amd_iommu, iommu);
+	int ret;
 
 	pr_debug("%s: iommu_devid=%#x, gid=%#x, hdev_id=%#x, gdev_id=%#x\n",
 		 __func__, pci_dev_id(iommu->dev), aviommu->gid, hdev_id,
 		 gdev_id);
 
 	mutex_lock(&aviommu->vfctrl_lock);
-	set_device_mapping_unlocked(iommu, aviommu->gid, hdev_id, gdev_id, 0);
+	ret = set_device_mapping_unlocked(iommu, aviommu->gid, hdev_id,
+					  gdev_id, 0);
 	mutex_unlock(&aviommu->vfctrl_lock);
+	return ret;
 }
 
 #define DOMID_ENTRY_GDOMID_MASK	GENMASK_ULL(61, 46)
@@ -694,29 +710,22 @@ static int domain_id_update_unlocked(struct amd_iommu *iommu, u16 gid,
 				     u16 hdom_id, u16 gdom_id)
 {
 	u64 val;
-	u8 __iomem *vfctrl = VIOMMU_VFCTRL_MMIO_BASE(iommu, gid);
 
 	val = FIELD_PREP(DOMID_ENTRY_GDOMID_MASK, gdom_id) |
 	      FIELD_PREP(DOMID_ENTRY_HDOMID_MASK, hdom_id) |
 	      DOMID_ENTRY_WRITE | DOMID_ENTRY_VALID;
 
-	vfctrl_wait_write_clear(iommu, gid,
-				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
-	writeq(val, vfctrl + VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
-	vfctrl_wait_write_clear(iommu, gid,
-				VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET);
-
-	return 0;
+	return vfctrl_ring_write(iommu, gid,
+				 VIOMMU_VFCTRL_GUEST_DID_MAP_CONTROL1_OFFSET,
+				 val);
 }
 
 /*
  * Program a gdom_id -> hdom_id entry through VFCTRL CONTROL1.
  * Caller must hold aviommu->vfctrl_lock.
  *
- * Returns 0 on success or a negative errno. A caller that tears down
- * state must call this first so a failure leaves that state intact.
- * Nothing in the update fails today; the return value keeps that
- * ordering safe if one is added.
+ * -EBUSY: the doorbell was not written; the previous map is unchanged.
+ * -ETIMEDOUT: the new map was written and WRITE is still set.
  */
 int amd_viommu_domain_id_update_locked(struct amd_iommu_viommu *aviommu,
 				       u16 hdom_id, u16 gdom_id)
@@ -788,31 +797,36 @@ static void viommu_prefill_resched(struct amd_iommu_viommu *aviommu, int i)
  * the 128K MMIO loop can yield. Safe on init: vDevice/nested attach
  * cannot run until viommu->ops is published after init_one().
  */
-static void viommu_prefill_mapping(struct amd_iommu *iommu,
-				   struct amd_iommu_viommu *aviommu)
+static int viommu_prefill_mapping(struct amd_iommu *iommu,
+				  struct amd_iommu_viommu *aviommu)
 {
-	int i;
+	int i, ret = 0;
 	u16 gid = aviommu->gid;
 
 	if (!viommu_vfctrl_ready(iommu))
-		return;
+		return 0;
 
 	mutex_lock(&aviommu->vfctrl_lock);
 	if (aviommu->domid_table) {
 		for (i = 0; i <= VIOMMU_MAX_GDOMID; i++) {
-			domain_id_update_unlocked(iommu, gid,
-						  aviommu->parent->id, i);
+			ret = domain_id_update_unlocked(iommu, gid,
+							aviommu->parent->id, i);
+			if (ret)
+				break;
 			viommu_prefill_resched(aviommu, i);
 		}
 	}
 
-	if (aviommu->devid_table) {
+	if (!ret && aviommu->devid_table) {
 		for (i = 0; i <= VIOMMU_MAX_GDEVID; i++) {
-			set_device_mapping_unlocked(iommu, gid, 0, i, 0);
+			ret = set_device_mapping_unlocked(iommu, gid, 0, i, 0);
+			if (ret)
+				break;
 			viommu_prefill_resched(aviommu, i);
 		}
 	}
 	mutex_unlock(&aviommu->vfctrl_lock);
+	return ret;
 }
 
 /*
@@ -1051,12 +1065,21 @@ int amd_viommu_init_one(struct amd_iommu *iommu, struct amd_iommu_viommu *viommu
 	if (ret)
 		goto err_out;
 
-	viommu_prefill_mapping(iommu, viommu);
+	ret = viommu_prefill_mapping(iommu, viommu);
+	if (ret)
+		goto err_out;
 
 	return 0;
 err_out:
+	/*
+	 * -EBUSY from uninit means the gid is parked. A prefill -EBUSY
+	 * whose WRITE bit then cleared is a finished timeout, so report
+	 * -ETIMEDOUT and let the caller free the gid.
+	 */
 	if (amd_viommu_uninit_one(iommu, viommu) == -EBUSY)
 		return -EBUSY;
+	if (ret == -EBUSY)
+		return -ETIMEDOUT;
 	return ret;
 }
 

@@ -324,6 +324,7 @@ static int _amd_viommu_vdevice_init(struct iommufd_vdevice *vdev)
 	struct pci_dev *pdev;
 	struct iommufd_viommu *viommu = vdev->viommu;
 	struct amd_iommu_viommu *aviommu = container_of(viommu, struct amd_iommu_viommu, core);
+	int ret;
 
 	if (!dev_is_pci(dev))
 		return -EINVAL;
@@ -335,8 +336,10 @@ static int _amd_viommu_vdevice_init(struct iommufd_vdevice *vdev)
 	pr_debug("%s: gid=%#x, hdev_id=%#x, gdev_id=%#llx\n", __func__,
 		 aviommu->gid, pci_dev_id(pdev), vdev->virt_id);
 
-	amd_viommu_set_device_mapping(aviommu, pci_dev_id(pdev),
-				      vdev->virt_id);
+	ret = amd_viommu_set_device_mapping(aviommu, pci_dev_id(pdev),
+					    vdev->virt_id);
+	if (ret)
+		return ret;
 	vdev->destroy = _amd_viommu_vdevice_destroy;
 
 	return 0;
