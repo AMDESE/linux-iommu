@@ -684,6 +684,12 @@ int iopt_set_dirty_tracking(struct io_pagetable *iopt,
 	if (!ops)
 		return -EOPNOTSUPP;
 
+	/*
+	 * Map fill and unmap change the page table with domains_rwsem held
+	 * for read. Hold it for write so the driver may rewrite existing
+	 * leaves, and so a second enable cannot run alongside this one.
+	 */
+	down_write(&iopt->domains_rwsem);
 	down_read(&iopt->iova_rwsem);
 
 	/* Clear dirty bits from PTEs to ensure a clean snapshot */
@@ -697,6 +703,7 @@ int iopt_set_dirty_tracking(struct io_pagetable *iopt,
 
 out_unlock:
 	up_read(&iopt->iova_rwsem);
+	up_write(&iopt->domains_rwsem);
 	return ret;
 }
 
