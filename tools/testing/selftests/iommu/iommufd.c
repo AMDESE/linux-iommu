@@ -2290,6 +2290,46 @@ TEST_F(iommufd_dirty_tracking, set_dirty_tracking)
 	test_ioctl_destroy(hwpt_id);
 }
 
+TEST_F(iommufd_dirty_tracking, dmabuf_set_dirty_tracking)
+{
+	size_t buf_size = PAGE_SIZE * 4;
+	struct iommu_ioas_copy copy_cmd = {
+		.size = sizeof(copy_cmd),
+		.flags = IOMMU_IOAS_MAP_WRITEABLE | IOMMU_IOAS_MAP_READABLE,
+		.dst_ioas_id = self->ioas_id,
+		.src_ioas_id = self->ioas_id,
+		.length = buf_size,
+	};
+	uint32_t stddev_id;
+	uint32_t hwpt_id;
+	__u64 iova1, iova2;
+	int dfd1, dfd2;
+
+	/* Two dma-buf pages, one of them backing two areas */
+	test_cmd_get_dmabuf(buf_size, &dfd1);
+	test_cmd_get_dmabuf(buf_size, &dfd2);
+	test_ioctl_ioas_map_file(dfd1, 0, buf_size, &iova1);
+	test_ioctl_ioas_map_file(dfd2, 0, buf_size, &iova2);
+	copy_cmd.src_iova = iova1;
+	ASSERT_EQ(0, ioctl(self->fd, IOMMU_IOAS_COPY, &copy_cmd));
+
+	test_cmd_hwpt_alloc(self->idev_id, self->ioas_id,
+			    IOMMU_HWPT_ALLOC_DIRTY_TRACKING, &hwpt_id);
+	test_cmd_mock_domain(hwpt_id, &stddev_id, NULL, NULL);
+
+	test_cmd_set_dirty_tracking(hwpt_id, true);
+	test_cmd_revoke_dmabuf(dfd1, true);
+	test_cmd_set_dirty_tracking(hwpt_id, false);
+	test_cmd_set_dirty_tracking(hwpt_id, true);
+	test_cmd_revoke_dmabuf(dfd1, false);
+	test_cmd_set_dirty_tracking(hwpt_id, false);
+
+	test_ioctl_destroy(stddev_id);
+	test_ioctl_destroy(hwpt_id);
+	close(dfd1);
+	close(dfd2);
+}
+
 TEST_F(iommufd_dirty_tracking, pasid_set_dirty_tracking)
 {
 	uint32_t stddev_id, ioas_id, hwpt_id, pasid = 100;

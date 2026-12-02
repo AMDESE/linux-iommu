@@ -675,10 +675,65 @@ static int iopt_clear_dirty_data(struct io_pagetable *iopt,
 	return ret;
 }
 
+struct iopt_dmabuf_locks {
+	struct iopt_pages **pages;
+	unsigned int num;
+};
+
+/*
+ * dma-buf revoke unmaps holding only pages->mutex. Take it for each distinct
+ * dma-buf backed pages in the IOAS so revoke cannot change the table while
+ * the driver rewrites leaves.
+ */
+static int iopt_lock_dmabuf_pages(struct io_pagetable *iopt,
+				  struct iopt_dmabuf_locks *locks)
+{
+	struct iopt_area *area;
+	unsigned int max = 0;
+	unsigned int i;
+
+	lockdep_assert_held(&iopt->iova_rwsem);
+
+	for (area = iopt_area_iter_first(iopt, 0, ULONG_MAX); area;
+	     area = iopt_area_iter_next(area, 0, ULONG_MAX))
+		if (area->pages && iopt_is_dmabuf(area->pages))
+			max++;
+	if (!max)
+		return 0;
+
+	locks->pages = kzalloc_objs(*locks->pages, max, GFP_KERNEL_ACCOUNT);
+	if (!locks->pages)
+		return -ENOMEM;
+
+	for (area = iopt_area_iter_first(iopt, 0, ULONG_MAX); area;
+	     area = iopt_area_iter_next(area, 0, ULONG_MAX)) {
+		struct iopt_pages *pages = area->pages;
+
+		if (!pages || !iopt_is_dmabuf(pages))
+			continue;
+		for (i = 0; i != locks->num; i++)
+			if (locks->pages[i] == pages)
+				break;
+		if (i != locks->num)
+			continue;
+		mutex_lock_nest_lock(&pages->mutex, &iopt->iova_rwsem);
+		locks->pages[locks->num++] = pages;
+	}
+	return 0;
+}
+
+static void iopt_unlock_dmabuf_pages(struct iopt_dmabuf_locks *locks)
+{
+	while (locks->num)
+		mutex_unlock(&locks->pages[--locks->num]->mutex);
+	kfree(locks->pages);
+}
+
 int iopt_set_dirty_tracking(struct io_pagetable *iopt,
 			    struct iommu_domain *domain, bool enable)
 {
 	const struct iommu_dirty_ops *ops = domain->dirty_ops;
+	struct iopt_dmabuf_locks locks = {};
 	int ret = 0;
 
 	if (!ops)
@@ -694,6 +749,9 @@ int iopt_set_dirty_tracking(struct io_pagetable *iopt,
 
 	/* Clear dirty bits from PTEs to ensure a clean snapshot */
 	if (enable) {
+		ret = iopt_lock_dmabuf_pages(iopt, &locks);
+		if (ret)
+			goto out_unlock;
 		ret = iopt_clear_dirty_data(iopt, domain);
 		if (ret)
 			goto out_unlock;
@@ -702,6 +760,7 @@ int iopt_set_dirty_tracking(struct io_pagetable *iopt,
 	ret = ops->set_dirty_tracking(domain, enable);
 
 out_unlock:
+	iopt_unlock_dmabuf_pages(&locks);
 	up_read(&iopt->iova_rwsem);
 	up_write(&iopt->domains_rwsem);
 	return ret;
