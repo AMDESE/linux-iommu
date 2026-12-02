@@ -1,0 +1,103 @@
+vIOMMU and dirty-tracking fixups
+================================
+
+Fixes found after the vIOMMU migration and SDXI series: alias dirty
+tracking, VFCTRL teardown, nested attach, and the large-leaf split
+that runs when IOMMU dirty tracking starts.
+
+Dirty tracking
+--------------
+1. iommu/amd: copy HAD onto alias DTEs when tracking toggles
+
+   The invalidate reloaded alias slots from a DTE that still had
+   the old HAD, so DMA under an alias was never marked dirty.
+
+GA log
+------
+2. iommu/amd: hold RCU across the GA-log notifier call
+
+   Unregister could return while the preemptible IRQ thread was
+   still inside the KVM callback.
+
+VFCTRL
+------
+3. iommu/amd: keep a vIOMMU map while VFCTRL WRITE is set
+
+   A window is freed only after its doorbell reads zero. Until
+   then the pages stay mapped and the gid stays reserved.
+
+4. iommu/amd: fail VFCTRL map updates that do not retire
+
+   A second doorbell posted while WRITE was set was treated as
+   done. Callers now get -EBUSY or -ETIMEDOUT.
+
+Build and KVM
+-------------
+5. iommu/amd: drop x86-only include from amd-iommu.h
+
+   The header pulled in asm/irq_remapping.h and broke non-x86
+   builds that include linux/amd-iommu.h.
+
+6. KVM: x86: gate cmpxchg16b emulation on CONFIG_X86_64
+
+   32-bit builds have no __uint128_t. The 16-byte path is
+   64-bit only.
+
+7. KVM: SVM: serialize ext IRTE clear against whole-VM flush
+
+   Clear could free ir_data while a flush was still
+   deactivating it. Both paths take ext_ir_lock.
+
+Nested attach
+-------------
+8. iommu/amd: hold parent binding for vIOMMU translate DTE
+
+   Parent invalidations skipped this IOMMU when no endpoint was
+   attached to the parent. The translate DTE binds it first.
+
+9. iommu/amd: drop nested parent binding after DTE switch
+
+   The old parent binding is dropped only after the new DTE is
+   live, so a parent unmap still waits on this IOMMU.
+
+10. iommu/amd: let guest DomID 0 use the gdomid xarray
+
+    Index 0 was reserved, so guest DomID 0 was never stored and
+    parent flushes missed that mapping.
+
+11. iommu/amd: flush whole ATC of nested ATS devices
+
+    A stage-2 range does not match ATC entries keyed by guest
+    addresses. Nested ATS devices get one full ATC flush.
+
+12. iommu/amd: rewrite the whole DTE when its vIOMMU identity changes
+
+    The lower-half fast path left the old guest identity in the
+    upper half when a nested attachment was replaced.
+
+13. iommu/amd: release the paging domain on a nested attach
+
+    The device stayed on its old paging domain. That domain can
+    now be destroyed without leaving a dangling pointer.
+
+Large-leaf split
+----------------
+14. iommufd: exclude map and unmap while dirty tracking changes
+
+    The split ran with iova_rwsem held for read. Map and unmap
+    write the page table outside that lock.
+
+15. iommupt: keep the dirty bit when splitting a large leaf
+
+    Rebuilt leaves copied permissions only, so a dirty leaf
+    became clean and those pages were not copied again.
+
+16. iommupt: never rewrite a cleared entry when clearing dirty
+
+    A plain read-modify-write could restore an entry that
+    dma-buf revoke had already cleared.
+
+17. iommufd: keep dma-buf revoke off the table during dirty enable
+
+    Revoke unmaps under pages->mutex only. Enable now holds that
+    mutex for each dma-buf in the IOAS while the split runs.
