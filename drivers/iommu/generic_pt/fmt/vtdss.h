@@ -152,8 +152,16 @@ static inline bool vtdss_pt_entry_is_write_dirty(const struct pt_state *pts)
 static inline void vtdss_pt_entry_make_write_clean(struct pt_state *pts)
 {
 	u64 *tablep = pt_cur_table(pts, u64) + pts->index;
+	u64 old = READ_ONCE(*tablep);
 
-	WRITE_ONCE(*tablep, READ_ONCE(*tablep) & ~(u64)VTDSS_FMT_D);
+	/*
+	 * The HW may set D and a dma-buf revoke may clear the entry at any
+	 * time, so never store a value read earlier.
+	 */
+	do {
+		if (!(old & VTDSS_FMT_D))
+			break;
+	} while (!try_cmpxchg64(tablep, &old, old & ~(u64)VTDSS_FMT_D));
 }
 #define pt_entry_make_write_clean vtdss_pt_entry_make_write_clean
 

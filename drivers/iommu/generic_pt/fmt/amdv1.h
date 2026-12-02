@@ -305,8 +305,19 @@ static inline void amdv1pt_entry_make_write_clean(struct pt_state *pts)
 		      log2_set_mod(pts->index, 0, num_contig_lg2);
 	u64 *end = tablep + log2_to_int(num_contig_lg2);
 
-	for (; tablep != end; tablep++)
-		WRITE_ONCE(*tablep, READ_ONCE(*tablep) & ~(u64)AMDV1PT_FMT_D);
+	/*
+	 * The HW may set D and a dma-buf revoke may clear the entry at any
+	 * time, so never store a value read earlier.
+	 */
+	for (; tablep != end; tablep++) {
+		u64 old = READ_ONCE(*tablep);
+
+		do {
+			if (!(old & AMDV1PT_FMT_D))
+				break;
+		} while (!try_cmpxchg64(tablep, &old,
+					old & ~(u64)AMDV1PT_FMT_D));
+	}
 }
 #define pt_entry_make_write_clean amdv1pt_entry_make_write_clean
 
