@@ -427,6 +427,154 @@ static void test_mixed(struct kunit *test)
 	check_iova(test, start, oa, len);
 }
 
+#define pt_iommu_split_large_leaves \
+	CONCATENATE(CONCATENATE(pt_iommu_, PTPFX), split_large_leaves)
+int pt_iommu_split_large_leaves(struct iommu_domain *domain,
+				unsigned int max_lg2);
+
+static int __make_dirty(struct pt_range *range, void *arg, unsigned int level,
+			struct pt_table_p *table)
+{
+	struct pt_state pts = pt_init(range, level, table);
+
+	switch (pt_load_single_entry(&pts)) {
+	case PT_ENTRY_TABLE:
+		return pt_descend(&pts, arg, __make_dirty);
+	case PT_ENTRY_OA:
+		return pt_entry_make_write_dirty(&pts) ? 0 : -EAGAIN;
+	default:
+		return -ENOENT;
+	}
+}
+
+struct split_leaves {
+	unsigned int leaf_lg2;
+	unsigned int leaves;
+	unsigned int wrong_size;
+	unsigned int dirty;
+};
+
+static int __check_split(struct pt_range *range, void *arg, unsigned int level,
+			 struct pt_table_p *table)
+{
+	struct pt_state pts = pt_init(range, level, table);
+	struct split_leaves *split = arg;
+
+	for_each_pt_level_entry(&pts) {
+		if (pts.type == PT_ENTRY_TABLE) {
+			pt_descend(&pts, arg, __check_split);
+			continue;
+		}
+		if (pts.type != PT_ENTRY_OA)
+			continue;
+		split->leaves++;
+		if (pt_entry_oa_lg2sz(&pts) != split->leaf_lg2)
+			split->wrong_size++;
+		if (pt_entry_is_write_dirty(&pts))
+			split->dirty++;
+	}
+	return 0;
+}
+
+enum split_dirty { SPLIT_CLEAN, SPLIT_DIRTY_FIRST, SPLIT_DIRTY_LAST };
+
+/*
+ * Map one leaf of big_lg2 at va, dirty its first or last item, and split it
+ * to small_lg2. Returns false if the format cannot split that far in one step.
+ */
+static bool split_one(struct kunit *test, pt_vaddr_t va, pt_oaddr_t paddr,
+		      unsigned int big_lg2, unsigned int small_lg2,
+		      enum split_dirty dirty)
+{
+	struct kunit_iommu_priv *priv = test->priv;
+	pt_vaddr_t big_len = log2_to_int(big_lg2);
+	pt_vaddr_t last = va + big_len - 1;
+	struct split_leaves split = { .leaf_lg2 = small_lg2 };
+	struct pt_range range;
+	pt_vaddr_t off;
+	int ret;
+
+	do_map(test, va, paddr, big_len);
+	if (dirty != SPLIT_CLEAN) {
+		off = 0;
+		if (dirty == SPLIT_DIRTY_LAST)
+			off = big_len - priv->smallest_pgsz;
+		range = pt_make_range(priv->common, va + off,
+				      va + off + priv->smallest_pgsz - 1);
+		ret = pt_walk_range(&range, __make_dirty, NULL);
+		KUNIT_ASSERT_NO_ERRNO(test, ret);
+	}
+
+	ret = pt_iommu_split_large_leaves(&priv->domain, small_lg2);
+	if (ret == -EOPNOTSUPP) {
+		do_unmap(test, va, big_len);
+		return false;
+	}
+	KUNIT_ASSERT_NO_ERRNO(test, ret);
+
+	range = pt_make_range(priv->common, va, last);
+	KUNIT_ASSERT_NO_ERRNO(test,
+			      pt_walk_range(&range, __check_split, &split));
+	KUNIT_ASSERT_EQ(test, split.leaves, log2_div(big_len, small_lg2));
+	KUNIT_ASSERT_EQ(test, split.wrong_size, 0);
+	KUNIT_ASSERT_EQ(test, split.dirty,
+			dirty == SPLIT_CLEAN ? 0 : split.leaves);
+
+	for (off = 0; off != big_len; off += log2_to_int(small_lg2))
+		KUNIT_ASSERT_EQ(test,
+				iommu_iova_to_phys(&priv->domain, va + off),
+				(phys_addr_t)(paddr + off));
+
+	do_unmap(test, va, big_len);
+	return true;
+}
+
+/*
+ * Split a leaf, clean or dirty, into each smaller page size. The HW may set
+ * the dirty bit in any item of a contiguous leaf: dirtying the last item
+ * needs the whole run to be read, and dirtying the first needs it to be read
+ * before that item is rewritten.
+ */
+static void test_split_dirty(struct kunit *test)
+{
+	struct kunit_iommu_priv *priv = test->priv;
+	pt_vaddr_t va = pt_top_range(priv->common).va;
+	pt_vaddr_t max_len = IS_32BIT ? SZ_1G : SZ_4G;
+	pt_vaddr_t pgsize_bitmap = priv->safe_pgsize_bitmap;
+	unsigned int big_lg2, small_lg2;
+	unsigned int count = 0;
+
+	if (!pt_dirty_supported(priv->common))
+		kunit_skip(test, "Format does not support dirty tracking");
+
+	for (big_lg2 = 0; big_lg2 != PT_VADDR_MAX_LG2; big_lg2++) {
+		pt_vaddr_t big_len = log2_to_int(big_lg2);
+		pt_oaddr_t paddr = log2_set_mod(priv->test_oa, 0, big_lg2);
+
+		if (!(pgsize_bitmap & big_len) || big_len > max_len)
+			continue;
+
+		/* At most 2048 leaves per split */
+		for (small_lg2 = big_lg2 > 11 ? big_lg2 - 11 : 0;
+		     small_lg2 != big_lg2; small_lg2++) {
+			if (!(pgsize_bitmap & log2_to_int(small_lg2)))
+				continue;
+			if (!split_one(test, va, paddr, big_lg2, small_lg2,
+				       SPLIT_CLEAN))
+				continue;
+			split_one(test, va, paddr, big_lg2, small_lg2,
+				  SPLIT_DIRTY_FIRST);
+			split_one(test, va, paddr, big_lg2, small_lg2,
+				  SPLIT_DIRTY_LAST);
+			count++;
+		}
+	}
+	KUNIT_ASSERT_EQ(test, count_valids(test), 0);
+
+	if (count == 0)
+		kunit_skip(test, "Test needs two page sizes");
+}
+
 static struct kunit_case iommu_test_cases[] = {
 	KUNIT_CASE_FMT(test_increase_level),
 	KUNIT_CASE_FMT(test_map_simple),
@@ -435,6 +583,7 @@ static struct kunit_case iommu_test_cases[] = {
 	KUNIT_CASE_FMT(test_random_map),
 	KUNIT_CASE_FMT(test_pgsize_boundary),
 	KUNIT_CASE_FMT(test_mixed),
+	KUNIT_CASE_FMT(test_split_dirty),
 	{},
 };
 

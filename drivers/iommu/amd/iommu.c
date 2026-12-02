@@ -3980,9 +3980,10 @@ static int amd_iommu_set_dirty_tracking(struct iommu_domain *domain,
 	int ret = 0;
 
 	/*
-	 * iopt_set_dirty_tracking() holds iova_rwsem and has already cleared
-	 * dirty bits, so the table is stable and no IOTLB dirty bit is waiting
-	 * to be written back. Split before HAD is enabled.
+	 * iopt_set_dirty_tracking() holds domains_rwsem for write, which keeps
+	 * IOAS map, unmap and other enables off this table. It has already
+	 * cleared dirty bits, so no IOTLB dirty bit is waiting to be written
+	 * back. Split before HAD is enabled.
 	 */
 	if (enable && !READ_ONCE(pdomain->dirty_tracking)) {
 		ret = pt_iommu_amdv1_split_large_leaves(

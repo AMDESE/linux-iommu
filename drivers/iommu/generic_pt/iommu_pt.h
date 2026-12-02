@@ -449,9 +449,11 @@ static inline struct pt_table_p *table_alloc(const struct pt_state *parent_pts,
 /*
  * Replace one leaf with a table of leaves at the next level. The next level's
  * item size is the largest leaf written there; the caller has checked that
- * size is no larger than the dirty-tracking cap.
+ * size is no larger than the dirty-tracking cap. @dirty marks every new leaf
+ * write dirty.
  */
-static int split_leaf_to_child(struct pt_state *parent, unsigned int max_lg2)
+static int split_leaf_to_child(struct pt_state *parent, unsigned int max_lg2,
+			       bool dirty)
 {
 	struct pt_iommu *iommu_table =
 		iommu_from_common(parent->range->common);
@@ -502,6 +504,8 @@ static int split_leaf_to_child(struct pt_state *parent, unsigned int max_lg2)
 	for (i = 0; i < nitems; i += step) {
 		child_pts.index = i;
 		pt_install_leaf_entry(&child_pts, oa, leaf_lg2, &attrs);
+		if (dirty)
+			pt_entry_make_write_dirty(&child_pts);
 		oa += log2_to_int(leaf_lg2);
 	}
 
@@ -519,8 +523,12 @@ static int split_leaf_to_child(struct pt_state *parent, unsigned int max_lg2)
 	return 0;
 }
 
-/* Rewrite a contiguous leaf as several leaves of size max_lg2. */
-static void split_contig_leaf(struct pt_state *pts, unsigned int max_lg2)
+/*
+ * Rewrite a contiguous leaf as several leaves of size max_lg2. @dirty marks
+ * every new leaf write dirty.
+ */
+static void split_contig_leaf(struct pt_state *pts, unsigned int max_lg2,
+			      bool dirty)
 {
 	unsigned int isz = pt_table_item_lg2sz(pts);
 	unsigned int nitems = log2_to_int_t(unsigned int,
@@ -535,6 +543,8 @@ static void split_contig_leaf(struct pt_state *pts, unsigned int max_lg2)
 	for (i = 0; i < nitems; i += step) {
 		pts->index = start + i;
 		pt_install_leaf_entry(pts, oa, max_lg2, &attrs);
+		if (dirty)
+			pt_entry_make_write_dirty(pts);
 		oa += log2_to_int(max_lg2);
 	}
 	pts->index = start;
@@ -551,6 +561,7 @@ static int __split_large_leaves(struct pt_range *range, void *arg,
 	while (pts.index < pts.end_index) {
 		unsigned int oasz;
 		unsigned int isz;
+		bool dirty;
 
 		pt_index_to_va(&pts);
 		pt_load_entry(&pts);
@@ -574,6 +585,11 @@ static int __split_large_leaves(struct pt_range *range, void *arg,
 			continue;
 		}
 
+		/*
+		 * The HW may set the dirty bit in any item of a contiguous
+		 * leaf, so read it for the whole run before any item changes.
+		 */
+		dirty = pt_entry_is_write_dirty(&pts);
 		if (isz > max_lg2) {
 			unsigned int n = log2_to_int_t(unsigned int, oasz - isz);
 			unsigned int start = pts.index;
@@ -583,13 +599,13 @@ static int __split_large_leaves(struct pt_range *range, void *arg,
 				pts.index = start + i;
 				pt_index_to_va(&pts);
 				pt_load_entry(&pts);
-				ret = split_leaf_to_child(&pts, max_lg2);
+				ret = split_leaf_to_child(&pts, max_lg2, dirty);
 				if (ret)
 					return ret;
 			}
 			pts.index = start;
 		} else {
-			split_contig_leaf(&pts, max_lg2);
+			split_contig_leaf(&pts, max_lg2, dirty);
 		}
 		pts.index += log2_to_int_t(unsigned int, oasz - isz);
 	}
@@ -604,8 +620,9 @@ static int __split_large_leaves(struct pt_range *range, void *arg,
  * Dirty tracking records one bit per leaf. A leaf bigger than the migration
  * downtime window is re-dirtied in full by any write inside it, so precopy
  * cannot converge. Replace those leaves with smaller ones that cover the same
- * output address. Call this before dirty tracking is enabled: the IOTLB must
- * not still hold a dirty bit for a leaf this replaces.
+ * output address. If a replaced leaf is write dirty, every leaf replacing it
+ * is made write dirty. Call this before dirty tracking is enabled: the IOTLB
+ * must not still hold a dirty bit for a leaf this replaces.
  *
  * Context: The caller must exclude map and unmap for the whole table.
  *
